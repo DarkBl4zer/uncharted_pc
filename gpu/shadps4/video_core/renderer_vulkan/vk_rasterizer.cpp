@@ -2077,6 +2077,51 @@ bool AsyncChainDispatch(Vulkan::Scheduler& scheduler, u64 hash) {
            (scheduler.ChainOpen() && (h == ChainMidHash || h == u32(Copy64ShaderHash)));
 }
 
+/// bbport diagnosis, BB_CHAIN_TRACE=1: which inputs make the chain wait for graphics work (first
+/// 80 lines), with the compute shader that last wrote them (dispatches recorded since start).
+bool ChainTraceOn() {
+    static const bool on = [] {
+        const char* env = std::getenv("BB_CHAIN_TRACE");
+        return env && env[0] == '1';
+    }();
+    return on;
+}
+struct ChainTraceWriter {
+    VAddr begin, end;
+    u32 hash;
+    u64 tick;
+};
+std::mutex chain_trace_mutex;
+std::array<ChainTraceWriter, 4096> chain_trace_writers{};
+u64 chain_trace_count = 0;
+
+void NoteChainTraceWriters(const Shader::Info& cs, u64 tick) {
+    std::scoped_lock lk{chain_trace_mutex};
+    for (const auto& desc : cs.buffers) {
+        if (desc.IsSpecial() || !desc.is_written) {
+            continue;
+        }
+        const auto sharp = desc.GetSharp(cs);
+        if (sharp.base_address && sharp.GetSize()) {
+            chain_trace_writers[chain_trace_count++ % chain_trace_writers.size()] = {
+                sharp.base_address, sharp.base_address + sharp.GetSize(), u32(cs.pgm_hash),
+                tick};
+        }
+    }
+}
+
+std::string DescribeChainTraceWriter(VAddr address, u64 size) {
+    std::scoped_lock lk{chain_trace_mutex};
+    const u64 n = std::min<u64>(chain_trace_count, chain_trace_writers.size());
+    for (u64 i = 0; i < n; ++i) {
+        const auto& w = chain_trace_writers[(chain_trace_count - 1 - i) % chain_trace_writers.size()];
+        if (address < w.end && w.begin < address + size) {
+            return fmt::format("cs {:08x} at tick {} ({} dispatch writes ago)", w.hash, w.tick, i);
+        }
+    }
+    return "no traced dispatch (a draw or a copy?)";
+}
+
 /// Ends a chain dispatch (BeginAsyncChain) when it goes out of scope; the copy closes the chain.
 struct ChainScope {
     Vulkan::Scheduler* scheduler;
@@ -2197,15 +2242,27 @@ bool Rasterizer::BeginAsyncChain(const Shader::Info& cs, VAddr extra, u64 extra_
     // the open chain itself are ordered inside it; those of earlier chains on its queue.
     const u64 own_tick = scheduler.ChainOpen() ? scheduler.CurrentTick() : ~u64{0};
     u64 wait_tick = 0;
-    const auto input = [&](VAddr address, u64 size) {
+    static u32 traced = 0;
+    const auto input = [&](VAddr address, u64 size, bool written) {
         const u64 done = buffer_cache.LatestGpuWriteTick(address, size);
         const u64 tick = done ? done - 1 : 0;
         if (tick && tick < own_tick && !scheduler.IsChainTick(tick) && !scheduler.IsFree(tick)) {
             wait_tick = std::max(wait_tick, tick);
+            if (ChainTraceOn() && traced < 80) {
+                ++traced;
+                std::printf("Chain trace: cs %08x waits for buffer 0x%llx (%llu bytes, %s) "
+                            "written by tick %llu, current %llu, chain %s; writer %s\n",
+                            u32(cs.pgm_hash), static_cast<unsigned long long>(address),
+                            static_cast<unsigned long long>(size), written ? "written" : "read",
+                            static_cast<unsigned long long>(tick),
+                            static_cast<unsigned long long>(scheduler.CurrentTick()),
+                            scheduler.ChainOpen() ? "open" : "closed",
+                            DescribeChainTraceWriter(address, size).c_str());
+            }
         }
     };
     if (extra_size) {
-        input(extra, extra_size);
+        input(extra, extra_size, false);
     }
     for (const auto& desc : cs.buffers) {
         if (desc.IsSpecial()) {
@@ -2213,7 +2270,7 @@ bool Rasterizer::BeginAsyncChain(const Shader::Info& cs, VAddr extra, u64 extra_
         }
         const auto sharp = desc.GetSharp(cs);
         if (sharp.base_address && sharp.GetSize() != 0) {
-            input(sharp.base_address, sharp.GetSize());
+            input(sharp.base_address, sharp.GetSize(), desc.is_written);
         }
     }
     scheduler.BeginChainDispatch(wait_tick);
@@ -2265,6 +2322,9 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     // bbport (AsyncChainDispatch): the raycaster's chain on a queue of its own.
     ChainScope chain_scope{BeginAsyncChain(cs, 0, 0) ? &scheduler : nullptr,
                            static_cast<u32>(cs.pgm_hash)};
+    if (ChainTraceOn()) {
+        NoteChainTraceWriters(cs, scheduler.CurrentTick());
+    }
     if (upscaler->Enabled()) {
         upscaler->OnDispatch(cs.pgm_hash);
     }
@@ -2516,6 +2576,9 @@ void Rasterizer::DispatchIndirectRecord(const ComputePipeline* pipeline, VAddr a
     const auto& cs = pipeline->GetStage(Shader::SwStage::Compute);
     ChainScope chain_scope{BeginAsyncChain(cs, address, size) ? &scheduler : nullptr,
                            static_cast<u32>(cs.pgm_hash)};
+    if (ChainTraceOn()) {
+        NoteChainTraceWriters(cs, scheduler.CurrentTick());
+    }
     scheduler.PopPendingOperations();
     const u32 offset = 0;
 

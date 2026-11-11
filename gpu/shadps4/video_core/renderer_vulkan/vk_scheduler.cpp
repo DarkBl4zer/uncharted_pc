@@ -539,10 +539,20 @@ namespace {
 /// bbport (BB_FRAME_STATS): async chain statistics, printed every 2 s by the GPU command thread.
 struct ChainStats {
     u64 chains = 0, dispatches = 0, waited = 0;
+    /// At the chain's submission (chains that wait): GPU lag = age of the oldest graphics
+    /// submission not done yet (ns) and how many are not done; age of the one waited for.
+    u64 lag_ns = 0, lag_ticks = 0, waited_age_ns = 0, lag_samples = 0;
     std::array<u64, Scheduler::ChainCloseReasons> closes{};
     std::chrono::steady_clock::time_point window = std::chrono::steady_clock::now();
 };
 ChainStats chain_stats;
+/// bbport (BB_FRAME_STATS): when each tick of the draw scheduler was submitted (steady ns).
+std::array<std::atomic<s64>, 1024> g_submit_ns{};
+s64 SteadyNs() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
 } // namespace
 
 void Scheduler::BeginChainDispatch(u64 wait_tick) {
@@ -588,16 +598,36 @@ void Scheduler::SubmitChainLocked(u32 reason) {
         on_submit(info);
     }
     EndRendering();
-    SyncRecording();
-    WaitHostCopies();
-    Check(current_cmdbuf.end());
     // Waiting for its own tick (or later) would never end: the timeline reaches it after the chain.
     chain_wait_tick = std::min(chain_wait_tick, tick - 1);
     if (chain_wait_tick) {
         info.AddWait(work_semaphore.Handle(), chain_wait_tick);
     }
+    info.AddSignal(chain_semaphore.Handle(), tick);
+    // Before the submission: a landing registered for this tick finds it.
+    chain_ticks[tick % chain_ticks.size()].store(tick, std::memory_order_release);
+    if (BbStats::enabled && chain_wait_tick) {
+        work_semaphore.Refresh();
+        const u64 known = work_semaphore.KnownGpuTick();
+        const s64 now = SteadyNs();
+        const auto age = [&](u64 t) {
+            const s64 at = g_submit_ns[t % g_submit_ns.size()].load(std::memory_order_relaxed);
+            return at && now > at ? u64(now - at) : u64{0};
+        };
+        if (known < chain_wait_tick) {
+            chain_stats.lag_ns += age(known + 1);
+            chain_stats.lag_ticks += chain_wait_tick - known;
+            chain_stats.waited_age_ns += age(chain_wait_tick);
+        }
+        ++chain_stats.lag_samples;
+    }
+    if (BbStats::enabled) {
+        g_submit_ns[tick % g_submit_ns.size()].store(SteadyNs(), std::memory_order_relaxed);
+    }
+    SyncRecording();
+    WaitHostCopies();
+    Check(current_cmdbuf.end());
     const vk::Semaphore chain_handle = chain_semaphore.Handle();
-    info.AddSignal(chain_handle, tick);
     static constexpr std::array<vk::PipelineStageFlags, 4> all_commands = {
         vk::PipelineStageFlagBits::eAllCommands, vk::PipelineStageFlagBits::eAllCommands,
         vk::PipelineStageFlagBits::eAllCommands, vk::PipelineStageFlagBits::eAllCommands};
@@ -617,8 +647,6 @@ void Scheduler::SubmitChainLocked(u32 reason) {
         .signalSemaphoreCount = info.num_signal_semas,
         .pSignalSemaphores = info.signal_semas.data(),
     };
-    // Before the submission: a landing registered for this tick finds it.
-    chain_ticks[tick % chain_ticks.size()].store(tick, std::memory_order_release);
     if (chain_queue.submit(chain_submit) == vk::Result::eErrorDeviceLost) {
         std::printf("Device lost during the chain submit\n");
         DeviceLost(instance.GetDevice());
@@ -673,6 +701,14 @@ void Scheduler::SubmitChainLocked(u32 reason) {
                         static_cast<unsigned long long>(chain_stats.closes[ChainCloseDispatch]),
                         static_cast<unsigned long long>(chain_stats.closes[ChainCloseSubmit]),
                         static_cast<unsigned long long>(chain_stats.closes[ChainCloseEnd]));
+            if (chain_stats.lag_samples) {
+                const double n = double(chain_stats.lag_samples);
+                std::printf("Async chain wait: graphics work waited for not done at submission: "
+                            "%.1f command buffers, oldest submitted %.2f ms before, the one "
+                            "waited for %.2f ms before (per waiting chain)\n",
+                            double(chain_stats.lag_ticks) / n, double(chain_stats.lag_ns) / n / 1e6,
+                            double(chain_stats.waited_age_ns) / n / 1e6);
+            }
             chain_stats = {};
             chain_stats.window = now;
         }
@@ -788,6 +824,9 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
         }
     }
     ImGui::Core::TextureManager::Submit();
+    if (BbStats::enabled && on_submit) {
+        g_submit_ns[signal_value % g_submit_ns.size()].store(SteadyNs(), std::memory_order_relaxed);
+    }
     auto submit_result = instance.GetGraphicsQueue().submit(submit_info, info.fence);
     if (submit_result == vk::Result::eErrorDeviceLost) {
         std::printf("Device lost during submit\n");

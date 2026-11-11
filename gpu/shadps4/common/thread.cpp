@@ -3,9 +3,16 @@
 // SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <ctime>
+#include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
+#include <vector>
 
 
 #include "common/error.h"
@@ -171,10 +178,195 @@ bool AccurateSleep(const std::chrono::nanoseconds duration, std::chrono::nanosec
 
 #ifdef _WIN32
 
+namespace {
+
+/// bbport diagnostics: in-process stack sampler. BB_SAMPLE_THREADS="name1,name2" picks threads by
+/// the name they give themselves; while the file BB_SAMPLE_TRIGGER exists, every BB_SAMPLE_US
+/// (default 1000) each one is suspended, its stack unwound through the x64 unwind tables, and
+/// resumed. After BB_SAMPLE_SECONDS (default 10) the samples go to BB_SAMPLE_DIR as module+offset
+/// lines (symbolize offline) and the trigger is deleted. No debugger: nothing can kill the game.
+struct SampledThread {
+    HANDLE handle;
+    std::string name;
+};
+struct StackSample {
+    u8 thread;
+    u8 depth;
+    DWORD64 pc[30];
+};
+std::mutex g_sampled_mutex;
+std::vector<SampledThread> g_sampled;
+
+const char* SampleEnv(const char* key) {
+    const char* v = std::getenv(key);
+    return v && *v ? v : nullptr;
+}
+
+bool WantsSampling(const char* name) {
+    static const char* list = SampleEnv("BB_SAMPLE_THREADS");
+    if (!list || !SampleEnv("BB_SAMPLE_TRIGGER") || !SampleEnv("BB_SAMPLE_DIR")) {
+        return false;
+    }
+    const std::string_view all{list};
+    const std::string_view wanted{name};
+    size_t at = 0;
+    while (at <= all.size()) {
+        const size_t end = std::min(all.find(',', at), all.size());
+        if (all.substr(at, end - at) == wanted) {
+            return true;
+        }
+        at = end + 1;
+    }
+    return false;
+}
+
+void CaptureStack(HANDLE thread, u8 index, std::vector<StackSample>& out) {
+    if (out.size() == out.capacity() || SuspendThread(thread) == static_cast<DWORD>(-1)) {
+        return;
+    }
+    // Nothing below may allocate or lock: the suspended thread may hold the heap lock.
+    alignas(16) CONTEXT ctx{};
+    ctx.ContextFlags = CONTEXT_FULL;
+    StackSample s{};
+    s.thread = index;
+    if (GetThreadContext(thread, &ctx)) {
+        UNWIND_HISTORY_TABLE history{};
+        while (s.depth < std::size(s.pc) && ctx.Rip) {
+            s.pc[s.depth++] = ctx.Rip;
+            DWORD64 image_base = 0;
+            auto* entry = RtlLookupFunctionEntry(ctx.Rip, &image_base, &history);
+            if (!entry) {
+                if (!ctx.Rsp) {
+                    break;
+                }
+                ctx.Rip = *reinterpret_cast<DWORD64*>(ctx.Rsp);
+                ctx.Rsp += 8;
+                continue;
+            }
+            void* handler_data = nullptr;
+            DWORD64 establisher = 0;
+            RtlVirtualUnwind(UNW_FLAG_NHANDLER, image_base, ctx.Rip, entry, &ctx, &handler_data,
+                             &establisher, nullptr);
+        }
+    }
+    ResumeThread(thread);
+    out.push_back(s);
+}
+
+std::string ModuleOffset(DWORD64 pc) {
+    HMODULE module = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            reinterpret_cast<LPCWSTR>(pc), &module)) {
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "?+%llx", static_cast<unsigned long long>(pc));
+        return buf;
+    }
+    std::string name = "exe";
+    if (module != GetModuleHandleW(nullptr)) {
+        wchar_t path[MAX_PATH];
+        const DWORD n = GetModuleFileNameW(module, path, MAX_PATH);
+        std::wstring_view w{path, n};
+        w = w.substr(w.find_last_of(L"\\/") + 1);
+        name.assign(w.begin(), w.end());
+    }
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "+%llx",
+                  static_cast<unsigned long long>(pc - reinterpret_cast<DWORD64>(module)));
+    return name + buf;
+}
+
+void SamplerLoop() {
+    SetThreadDescription(GetCurrentThread(), L"bb:Sampler");
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+    const std::string trigger = SampleEnv("BB_SAMPLE_TRIGGER");
+    const std::string dir = SampleEnv("BB_SAMPLE_DIR");
+    const char* us_env = SampleEnv("BB_SAMPLE_US");
+    const char* sec_env = SampleEnv("BB_SAMPLE_SECONDS");
+    const s64 interval_us = std::max<s64>(100, us_env ? std::atoll(us_env) : 1000);
+    const s64 seconds = std::max<s64>(1, sec_env ? std::atoll(sec_env) : 10);
+    HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                          TIMER_ALL_ACCESS);
+    std::vector<StackSample> samples;
+    for (;;) {
+        Sleep(250);
+        if (GetFileAttributesA(trigger.c_str()) == INVALID_FILE_ATTRIBUTES) {
+            continue;
+        }
+        std::vector<SampledThread> threads;
+        {
+            std::scoped_lock lk{g_sampled_mutex};
+            threads = g_sampled;
+        }
+        samples.clear();
+        samples.reserve(static_cast<size_t>(seconds * 1'000'000 / interval_us + 1) *
+                        threads.size());
+        const auto start = std::chrono::steady_clock::now();
+        const auto stop = start + std::chrono::seconds(seconds);
+        u64 ticks = 0;
+        while (std::chrono::steady_clock::now() < stop) {
+            for (size_t i = 0; i < threads.size(); ++i) {
+                CaptureStack(threads[i].handle, static_cast<u8>(i), samples);
+            }
+            ++ticks;
+            LARGE_INTEGER due{.QuadPart = -interval_us * 10};
+            if (timer && SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) {
+                WaitForSingleObject(timer, INFINITE);
+            } else {
+                Sleep(1);
+            }
+        }
+        const double elapsed =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        SYSTEMTIME t;
+        GetLocalTime(&t);
+        char file[64];
+        std::snprintf(file, sizeof(file), "\\muestras_%02d-%02d-%02d.txt", t.wHour, t.wMinute,
+                      t.wSecond);
+        if (FILE* f = std::fopen((dir + file).c_str(), "w")) {
+            std::fprintf(f, "# %llu ticks in %.2f s (%.0f us each)\n",
+                         static_cast<unsigned long long>(ticks), elapsed,
+                         ticks ? elapsed * 1e6 / ticks : 0.0);
+            for (size_t i = 0; i < threads.size(); ++i) {
+                std::fprintf(f, "# thread %zu = %s\n", i, threads[i].name.c_str());
+            }
+            for (const StackSample& s : samples) {
+                std::fprintf(f, "%u", s.thread);
+                for (u8 d = 0; d < s.depth; ++d) {
+                    std::fprintf(f, " %s", ModuleOffset(s.pc[d]).c_str());
+                }
+                std::fputc('\n', f);
+            }
+            std::fclose(f);
+        }
+        DeleteFileA(trigger.c_str());
+    }
+}
+
+void RegisterForSampling(const char* name) {
+    if (!WantsSampling(name)) {
+        return;
+    }
+    HANDLE self = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION,
+                             FALSE, GetCurrentThreadId());
+    if (!self) {
+        return;
+    }
+    {
+        std::scoped_lock lk{g_sampled_mutex};
+        g_sampled.push_back({self, name});
+    }
+    static std::once_flag started;
+    std::call_once(started, [] { std::thread(SamplerLoop).detach(); });
+}
+
+} // namespace
+
 // Sets the debugger-visible name of the current thread.
 void SetCurrentThreadName(const char* name) {
     // bbport: guest thread names are kept by the C runtime.
     SetThreadDescription(GetCurrentThread(), UTF8ToUTF16W(name).data());
+    RegisterForSampling(name);
 }
 
 void SetThreadName(void* thread, const char* name) {
