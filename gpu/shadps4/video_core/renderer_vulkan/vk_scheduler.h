@@ -973,6 +973,13 @@ public:
     [[nodiscard]] vk::Semaphore ChainSemaphore() const noexcept {
         return chain_semaphore.Handle();
     }
+    /// bbport diagnosis (BB_FRAME_STATS): the graphics tick the chain at `tick` waited for
+    /// (0: none or not a chain tick).
+    [[nodiscard]] u64 ChainWaitTick(u64 tick) const noexcept {
+        return IsChainTick(tick)
+                   ? chain_wait_ticks[tick % chain_wait_ticks.size()].load(std::memory_order_acquire)
+                   : 0;
+    }
 
 private:
     void AllocateWorkerCommandBuffers();
@@ -1037,6 +1044,7 @@ private:
     u64 chain_wait_tick = 0;
     u32 chain_dispatches = 0;
     std::array<std::atomic<u64>, 256> chain_ticks{};
+    std::array<std::atomic<u64>, 256> chain_wait_ticks{};
     std::jthread recorder_thread;
     tracy::VkCtxScope* profiler_scope{};
 };

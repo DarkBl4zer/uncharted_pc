@@ -101,6 +101,9 @@ public:
             if constexpr (type == Type::GPU) {
                 const u32 frame = g_guest_frames.load(std::memory_order_relaxed);
                 const u64 tick = g_gpu_write_done_tick ? g_gpu_write_done_tick() : 0;
+                if (g_gpu_mark_trace) [[unlikely]] {
+                    g_gpu_mark_trace(dirty_addr, size, tick);
+                }
                 for (size_t page = start_page; page < end_page; ++page) {
                     gpu_frame[page] = frame;
                     gpu_tick[page] = tick;

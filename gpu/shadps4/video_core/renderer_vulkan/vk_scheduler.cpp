@@ -605,6 +605,8 @@ void Scheduler::SubmitChainLocked(u32 reason) {
     }
     info.AddSignal(chain_semaphore.Handle(), tick);
     // Before the submission: a landing registered for this tick finds it.
+    chain_wait_ticks[tick % chain_wait_ticks.size()].store(chain_wait_tick,
+                                                          std::memory_order_relaxed);
     chain_ticks[tick % chain_ticks.size()].store(tick, std::memory_order_release);
     if (BbStats::enabled && chain_wait_tick) {
         work_semaphore.Refresh();

@@ -176,6 +176,42 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
     static Vulkan::Scheduler* write_scheduler;
     write_scheduler = &scheduler;
     g_gpu_write_done_tick = [] { return write_scheduler->CurrentTick() + 1; };
+#ifdef _WIN32
+    // bbport diagnosis: BB_GPU_MARK_TRACE=<begin>-<end> (hex): the first 60 GPU write marks in
+    // that range, with the caller's stack as module offsets (symbolize with llvm-symbolizer).
+    static u64 mark_begin = 0, mark_end = 0;
+    if (const char* env = std::getenv("BB_GPU_MARK_TRACE")) {
+        char* dash = nullptr;
+        mark_begin = std::strtoull(env, &dash, 16);
+        mark_end = dash && *dash == '-' ? std::strtoull(dash + 1, nullptr, 16) : 0;
+    }
+    if (mark_end > mark_begin) {
+        g_gpu_mark_trace = [](u64 address, u64 size, u64 tick) {
+            if (address >= mark_end || address + size <= mark_begin ||
+                write_scheduler->ChainOpen()) {
+                return; // outside the range, or the chain's own writes
+            }
+            static std::atomic<u32> reported{0};
+            if (reported.fetch_add(1, std::memory_order_relaxed) >= 60) {
+                return;
+            }
+            void* frames[20]{};
+            const u16 count = CaptureStackBackTrace(1, 20, frames, nullptr);
+            const auto base = reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
+            char line[512];
+            int n = std::snprintf(line, sizeof(line), "GPU mark 0x%llx +0x%llx done tick %llu stack:",
+                                  static_cast<unsigned long long>(address),
+                                  static_cast<unsigned long long>(size),
+                                  static_cast<unsigned long long>(tick));
+            for (u16 i = 0; i < count && n > 0 && n < int(sizeof(line)) - 20; ++i) {
+                n += std::snprintf(line + n, sizeof(line) - n, " %llx",
+                                   static_cast<unsigned long long>(
+                                       reinterpret_cast<uintptr_t>(frames[i]) - base));
+            }
+            std::printf("%s\n", line);
+        };
+    }
+#endif
     land_stopping.store(false, std::memory_order_release);
     land_instance.store(this, std::memory_order_release);
     const char* side_env = std::getenv("BB_SIDE_DOWNLOAD");
@@ -332,6 +368,9 @@ namespace {
 struct LandingStats {
     u64 landings = 0, gated = 0, flushes = 0;
     u64 to_tick_ns = 0;  ///< registered -> the GPU reached the tick
+    /// Chain landings: registered -> the graphics tick the chain waited for was done, and how
+    /// many of them had it done already when they were registered.
+    u64 chain_landings = 0, dep_ns = 0, dep_done_early = 0, chain_to_tick_ns = 0;
     u64 side_ns = 0;     ///< side queue copy, submit to fence
     u64 total_ns = 0;    ///< registered -> landed
     u64 max_total_ns = 0;
@@ -491,6 +530,19 @@ bool BufferCache::WaitLandingTick(u64 tick) {
 
 bool BufferCache::ExecuteLanding(Landing& landing) {
     auto& side = *side_queue;
+    // Diagnosis: a chain's landing waits for the graphics work the chain waited for first, to
+    // split its latency into "graphics work before it" and "the chain itself". The chain is
+    // done only after that work anyway, so this changes no timing.
+    const u64 dep_tick = LandingStatsOn() ? scheduler.ChainWaitTick(landing.tick) : 0;
+    bool dep_early = false;
+    u64 dep_ns = 0;
+    if (dep_tick) {
+        dep_early = scheduler.GetWorkSemaphore()->IsFree(dep_tick);
+        if (!WaitLandingTick(dep_tick)) {
+            return false;
+        }
+        dep_ns = NsSince(landing.registered);
+    }
     if (!WaitLandingTick(landing.tick)) {
         return false;
     }
@@ -558,6 +610,12 @@ bool BufferCache::ExecuteLanding(Landing& landing) {
             ++s.landings;
             s.gated += landing.seq != 0;
             s.to_tick_ns += to_tick_ns;
+            if (dep_tick) {
+                ++s.chain_landings;
+                s.dep_ns += dep_ns;
+                s.dep_done_early += dep_early;
+                s.chain_to_tick_ns += to_tick_ns;
+            }
             s.side_ns += side_ns;
             s.total_ns += total_ns;
             s.max_total_ns = std::max(s.max_total_ns, total_ns);
@@ -571,6 +629,16 @@ bool BufferCache::ExecuteLanding(Landing& landing) {
                             s.to_tick_ns / 1e3 / s.landings, s.side_ns / 1e3 / s.landings,
                             s.total_ns / 1e3 / s.landings, s.max_total_ns / 1e3,
                             100.0 * s.side_ns / (seconds * 1e9));
+                if (s.chain_landings) {
+                    std::printf("Landing split (chain landings %llu): registered -> graphics "
+                                "work it waited for done %.0f us (already done for %.0f%%), "
+                                "then the chain %.0f us\n",
+                                static_cast<unsigned long long>(s.chain_landings),
+                                s.dep_ns / 1e3 / s.chain_landings,
+                                100.0 * s.dep_done_early / s.chain_landings,
+                                (double(s.chain_to_tick_ns) - double(s.dep_ns)) / 1e3 /
+                                    s.chain_landings);
+                }
                 s = LandingStats{};
             }
         }

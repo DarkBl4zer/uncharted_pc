@@ -32,4 +32,8 @@ inline std::atomic<u32> g_guest_frames{0};
 /// marked now completes by then; BufferCache sets it).
 inline u64 (*g_gpu_write_done_tick)() = nullptr;
 
+/// bbport diagnosis (BB_GPU_MARK_TRACE=<begin>-<end>, hex): called for GPU write marks in that
+/// range, to find who writes it (set by BufferCache).
+inline void (*g_gpu_mark_trace)(u64 address, u64 size, u64 tick) = nullptr;
+
 } // namespace VideoCore
