@@ -2068,12 +2068,40 @@ constexpr u32 ChainMidHash = 0xc92150ba;
 /// waited for it, and so for the frame.
 constexpr u32 ChainSkinHash = 0x8f067540;
 
+/// bbport: more compute shaders that open the chain. In U1 before "Sanctuary?" 67921bad runs
+/// right before each 308607aa and writes 1 KiB next to its 8 KiB output, in the same 4 KiB page:
+/// write ticks are per page, so on the graphics queue it made the chain wait for the whole
+/// command buffer (7.8 ms of an 8 ms landing). BB_CHAIN_PREP=<hash>,... replaces the list
+/// (BB_CHAIN_PREP=0: none).
+constexpr u32 ChainPrepDefaultHash = 0x67921bad;
+bool ChainPrepHash(u32 h) {
+    static const std::vector<u32> hashes = [] {
+        std::vector<u32> list;
+        const char* env = std::getenv("BB_CHAIN_PREP");
+        if (!env) {
+            list.push_back(ChainPrepDefaultHash);
+        } else {
+            for (const char* p = env; *p;) {
+                char* end;
+                const u64 value = std::strtoull(p, &end, 16);
+                if (end == p) {
+                    break;
+                }
+                list.push_back(u32(value));
+                p = *end == ',' ? end + 1 : end;
+            }
+        }
+        return list;
+    }();
+    return std::find(hashes.begin(), hashes.end(), h) != hashes.end();
+}
+
 bool AsyncChainDispatch(Vulkan::Scheduler& scheduler, u64 hash) {
     if (!scheduler.ChainAvailable() || BbToggle::Disabled(BbToggle::AsyncChain)) {
         return false;
     }
     const u32 h = static_cast<u32>(hash);
-    return h == ChainStartHash || h == ChainSkinHash ||
+    return h == ChainStartHash || h == ChainSkinHash || ChainPrepHash(h) ||
            (scheduler.ChainOpen() && (h == ChainMidHash || h == u32(Copy64ShaderHash)));
 }
 
@@ -2090,10 +2118,65 @@ struct ChainTraceWriter {
     VAddr begin, end;
     u32 hash;
     u64 tick;
+    const char* kind = "cs";
 };
 std::mutex chain_trace_mutex;
 std::array<ChainTraceWriter, 4096> chain_trace_writers{};
 u64 chain_trace_count = 0;
+
+/// bbport: a 64-dword copy writing what the chain's first
+/// dispatch read before opens the chain itself. U1 before "Sanctuary?": the raycaster's 512-byte
+/// inputs are copied from CPU-written guest memory (never GPU-written) on the graphics queue
+/// right before the chain, which then waited ~8 ms for that command buffer.
+/// On by default (BB_CHAIN_FEED_COPY=0: off).
+bool ChainFeedCopyOn() {
+    static const bool on = [] {
+        const char* env = std::getenv("BB_CHAIN_FEED_COPY");
+        return !(env && env[0] == '0');
+    }();
+    return on;
+}
+
+/// Ranges the chain's first dispatch read (BB_CHAIN_TRACE or BB_CHAIN_FEED_COPY).
+std::mutex chain_input_mutex;
+/// The latest 256 distinct ranges, oldest replaced first: the raycaster's buffers move as the
+/// game goes on (a list that only filled up stopped learning after a while of play: back to
+/// ~49 FPS with the chain waiting again, 60 after a restart, 2026-11-12).
+std::array<std::pair<VAddr, u64>, 256> chain_inputs{};
+u32 chain_input_next = 0;
+
+void NoteChainInput(VAddr address, u64 size) {
+    if ((!ChainTraceOn() && !ChainFeedCopyOn()) || !address || !size) {
+        return;
+    }
+    std::scoped_lock lk{chain_input_mutex};
+    for (const auto& [a, s] : chain_inputs) {
+        if (a == address && s == size) {
+            return;
+        }
+    }
+    chain_inputs[chain_input_next++ % chain_inputs.size()] = {address, size};
+}
+
+bool FeedsChain(VAddr address, u64 size) {
+    std::scoped_lock lk{chain_input_mutex};
+    for (const auto& [a, s] : chain_inputs) {
+        if (s && address < a + s && a < address + size) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Writers other than dispatches (DMA fills and copies, draws writing buffers).
+void NoteChainTraceRange(VAddr address, u64 size, const char* kind, u32 hash, u64 tick) {
+    if (!ChainTraceOn() || !address || !size) {
+        return;
+    }
+    std::scoped_lock lk{chain_trace_mutex};
+    chain_trace_writers[chain_trace_count++ % chain_trace_writers.size()] = {
+        address, address + size, hash, tick, kind};
+}
 
 void NoteChainTraceWriters(const Shader::Info& cs, u64 tick) {
     std::scoped_lock lk{chain_trace_mutex};
@@ -2116,7 +2199,17 @@ std::string DescribeChainTraceWriter(VAddr address, u64 size) {
     for (u64 i = 0; i < n; ++i) {
         const auto& w = chain_trace_writers[(chain_trace_count - 1 - i) % chain_trace_writers.size()];
         if (address < w.end && w.begin < address + size) {
-            return fmt::format("cs {:08x} at tick {} ({} dispatch writes ago)", w.hash, w.tick, i);
+            return fmt::format("{} {:08x} at tick {} ({} writes ago)", w.kind, w.hash, w.tick, i);
+        }
+    }
+    // Write ticks are kept per 4 KiB page: a writer of the same pages outside the range.
+    const VAddr page_begin = address & ~VAddr{0xFFF};
+    const VAddr page_end = (address + size + 0xFFF) & ~VAddr{0xFFF};
+    for (u64 i = 0; i < n; ++i) {
+        const auto& w = chain_trace_writers[(chain_trace_count - 1 - i) % chain_trace_writers.size()];
+        if (page_begin < w.end && w.begin < page_end) {
+            return fmt::format("same page: {} {:08x} at 0x{:x}+0x{:x}, tick {} ({} writes ago)",
+                               w.kind, w.hash, w.begin, w.end - w.begin, w.tick, i);
         }
     }
     return "no traced dispatch (a draw or a copy?)";
@@ -2232,7 +2325,21 @@ void Rasterizer::ReadBackSmallWrittenBuffers() {
 /// dispatches, in order with the draws, or the GPU command thread once the pipe is drained
 /// (never both at once), so its dispatches do not drain the pipe.
 bool Rasterizer::BeginAsyncChain(const Shader::Info& cs, VAddr extra, u64 extra_size) {
-    if (!IsGpuSideThread() || !cs.images.empty() || !AsyncChainDispatch(scheduler, cs.pgm_hash)) {
+    // A copy feeding the chain opens it (BB_CHAIN_FEED_COPY; the copy closes it again,
+    // ChainScope), so the chain's first dispatch finds its input on the chain queue.
+    const auto feeds_chain = [&] {
+        if (!ChainFeedCopyOn() || u32(cs.pgm_hash) != u32(Copy64ShaderHash) ||
+            cs.buffers.size() != 2 || scheduler.ChainOpen() || !scheduler.ChainAvailable() ||
+            BbToggle::Disabled(BbToggle::AsyncChain)) {
+            return false;
+        }
+        const auto src = cs.buffers[0].GetSharp(cs);
+        const auto dst = cs.buffers[1].GetSharp(cs);
+        const u64 bytes = std::min<u64>(src.GetSize(), dst.GetSize());
+        return bytes && FeedsChain(dst.base_address, bytes);
+    };
+    if (!IsGpuSideThread() || !cs.images.empty() ||
+        (!AsyncChainDispatch(scheduler, cs.pgm_hash) && !feeds_chain())) {
         if (scheduler.ChainOpen()) {
             scheduler.CloseChain(Vulkan::Scheduler::ChainCloseDispatch);
         }
@@ -2244,6 +2351,9 @@ bool Rasterizer::BeginAsyncChain(const Shader::Info& cs, VAddr extra, u64 extra_
     u64 wait_tick = 0;
     static u32 traced = 0;
     const auto input = [&](VAddr address, u64 size, bool written) {
+        if (!written && u32(cs.pgm_hash) == ChainStartHash) {
+            NoteChainInput(address, size);
+        }
         const u64 done = buffer_cache.LatestGpuWriteTick(address, size);
         const u64 tick = done ? done - 1 : 0;
         if (tick && tick < own_tick && !scheduler.IsChainTick(tick) && !scheduler.IsFree(tick)) {
@@ -2327,6 +2437,28 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     }
     if (upscaler->Enabled()) {
         upscaler->OnDispatch(cs.pgm_hash);
+    }
+    // Diagnosis (BB_CHAIN_TRACE): a 64-dword copy writing what the chain's first dispatch reads,
+    // and where its own source comes from (first 40).
+    if (ChainTraceOn() && u32(cs.pgm_hash) == u32(Copy64ShaderHash) && cs.buffers.size() == 2) {
+        const auto src = cs.buffers[0].GetSharp(cs);
+        const auto dst = cs.buffers[1].GetSharp(cs);
+        const u64 bytes = std::min<u64>(src.GetSize(), dst.GetSize());
+        static u32 reported = 0;
+        if (bytes && reported < 40 && FeedsChain(dst.base_address, bytes)) {
+            ++reported;
+            const u64 done = buffer_cache.LatestGpuWriteTick(src.base_address, bytes);
+            std::printf("Copy64 feeds chain: 0x%llx <- 0x%llx (%llu bytes); source GPU-written %d, "
+                        "by tick %lld (current %llu, chain %s), writer %s\n",
+                        static_cast<unsigned long long>(dst.base_address),
+                        static_cast<unsigned long long>(src.base_address),
+                        static_cast<unsigned long long>(bytes),
+                        int(buffer_cache.IsRangeGpuWritten(src.base_address, bytes)),
+                        static_cast<long long>(done) - 1,
+                        static_cast<unsigned long long>(scheduler.CurrentTick()),
+                        scheduler.ChainOpen() ? "open" : "closed",
+                        DescribeChainTraceWriter(src.base_address, bytes).c_str());
+        }
     }
     if (ExecuteShaderHLE(cs, Regs(), cs_program, *this)) {
         return;
@@ -3528,6 +3660,10 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                 if (desc.is_written) {
                     // Raw storage-buffer writes can also make an aliased cached image stale.
                     texture_cache.InvalidateMemoryFromGPU(vsharp.base_address, size);
+                    if (stage.sw_stage != Shader::SwStage::Compute) {
+                        NoteChainTraceRange(vsharp.base_address, size, "draw", u32(stage.pgm_hash),
+                                            scheduler.CurrentTick());
+                    }
                 }
                 // The stream buffer holds no GPU writes (UntrackedStreamReads, ResetBindings).
                 if (desc.is_written || BbToggle::Disabled(BbToggle::UntrackedStreamReads) ||
@@ -4573,6 +4709,9 @@ void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds
         }
         return buffer_cache.ObtainBuffer(address, num_bytes, true);
     }();
+    if (!is_gds) {
+        NoteChainTraceRange(address, num_bytes, "DMA fill", value, scheduler.CurrentTick());
+    }
     runtime.FillBuffer(buffer, offset, num_bytes, value);
 }
 
@@ -4614,6 +4753,9 @@ void Rasterizer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, b
         }
         return buffer_cache.ObtainBuffer(dst, num_bytes, true, true);
     }();
+    if (!dst_gds) {
+        NoteChainTraceRange(dst, num_bytes, "DMA copy", u32(src), scheduler.CurrentTick());
+    }
     const vk::BufferCopy copy = {
         .srcOffset = src_offset,
         .dstOffset = dst_offset,
