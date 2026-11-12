@@ -10,6 +10,7 @@
 #include <bit>
 #include <cstdlib>
 #include <magic_enum/magic_enum.hpp>
+#include <xxhash.h>
 #include "bbport_copy.h"
 #include "bbport_toggles.h"
 #include "common/thread.h"
@@ -1305,6 +1306,80 @@ void BufferCache::CheckStableBindings() {
     }
 }
 
+namespace {
+/// bbport diagnosis (BB_FRAME_STATS): guest constants copied into the stream buffer per draw,
+/// and how many repeat an earlier copy of the same range with the same bytes (in the same
+/// submission, or at all within the table's memory). Printed every 5 s.
+struct StreamCopyStats {
+    struct Entry {
+        VAddr address;
+        u32 size;
+        u64 hash;
+        u64 tick;
+    };
+    std::array<Entry, 8192> recent{};
+    std::atomic<u64> copies{0}, bytes{0}, same_tick{0}, same_bytes{0}, same_tick_bytes{0};
+    std::atomic<u64> changed_same_tick{0}, reused{0}, reused_bytes{0};
+    std::atomic<u64> size_hist[5]{}; ///< <=64, <=256, <=1K, <=4K, more
+    std::mutex print_mutex;
+    std::chrono::steady_clock::time_point window = std::chrono::steady_clock::now();
+};
+StreamCopyStats g_stream_stats;
+
+void NoteStreamCopy(Core::MemoryManager* memory, VAddr address, u32 size, u64 tick) {
+    auto& s = g_stream_stats;
+    s.copies.fetch_add(1, std::memory_order_relaxed);
+    s.bytes.fetch_add(size, std::memory_order_relaxed);
+    s.size_hist[size <= 64 ? 0 : size <= 256 ? 1 : size <= 1024 ? 2 : size <= 4096 ? 3 : 4]
+        .fetch_add(1, std::memory_order_relaxed);
+    // Hashing every copy costs the draw recording thread a lot: BB_STREAM_STATS=1 only.
+    static const bool hashing = std::getenv("BB_STREAM_STATS") != nullptr;
+    if (hashing && memory->IsValidGpuMapping(address, size)) {
+        const u64 hash = XXH3_64bits(reinterpret_cast<const void*>(address), size);
+        auto& e = s.recent[(address >> 4 ^ size * 0x9E37u) % s.recent.size()];
+        if (e.address == address && e.size == size && e.hash == hash) {
+            s.same_bytes.fetch_add(1, std::memory_order_relaxed);
+            s.same_tick_bytes.fetch_add(e.tick == tick ? size : 0, std::memory_order_relaxed);
+            s.same_tick.fetch_add(e.tick == tick, std::memory_order_relaxed);
+        } else if (e.address == address && e.size == size && e.tick == tick) {
+            // Same range in the same submission with other bytes: a dedupe by range alone
+            // would bind stale constants here.
+            s.changed_same_tick.fetch_add(1, std::memory_order_relaxed);
+        }
+        e = {address, size, hash, tick};
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (now - s.window < std::chrono::seconds(5) || !s.print_mutex.try_lock()) {
+        return;
+    }
+    std::scoped_lock lk{std::adopt_lock, s.print_mutex};
+    const double secs = std::chrono::duration<double>(now - s.window).count();
+    s.window = now;
+    const u64 n = s.copies.exchange(0), b = s.bytes.exchange(0);
+    const u64 rep = s.same_bytes.exchange(0), rep_tick = s.same_tick.exchange(0);
+    const u64 rep_tick_bytes = s.same_tick_bytes.exchange(0);
+    const u64 changed = s.changed_same_tick.exchange(0);
+    const u64 reused = s.reused.exchange(0), reused_bytes = s.reused_bytes.exchange(0);
+    std::printf("Stream copies: reused (StreamCopyReuse) %.0f/s, %.1f MB/s not copied\n",
+                reused / secs, reused_bytes / secs / 1e6);
+    std::printf("Stream copies: same range, same submission, OTHER bytes: %.0f/s (%.3f%% of "
+                "copies)\n",
+                changed / secs, n ? 100.0 * changed / n : 0.0);
+    u64 hist[5];
+    for (int i = 0; i < 5; ++i) {
+        hist[i] = s.size_hist[i].exchange(0);
+    }
+    std::printf("Stream copies: %.0f/s, %.1f MB/s, %.0f bytes avg; same range+bytes as its last "
+                "copy %.1f%% (same submission %.1f%%, %.1f MB/s); sizes <=64 %llu <=256 %llu "
+                "<=1K %llu <=4K %llu more %llu\n",
+                n / secs, b / secs / 1e6, n ? double(b) / n : 0.0, n ? 100.0 * rep / n : 0.0,
+                n ? 100.0 * rep_tick / n : 0.0, rep_tick_bytes / secs / 1e6,
+                (unsigned long long)hist[0], (unsigned long long)hist[1],
+                (unsigned long long)hist[2], (unsigned long long)hist[3],
+                (unsigned long long)hist[4]);
+}
+} // namespace
+
 std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 size,
                                                         bool is_written, bool is_texel_buffer) {
     const bool stats = BufferStatsEnabled();
@@ -1328,6 +1403,9 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
             ++region.stream_count;
             region.stream_bytes += size;
         }
+        if (BbStats::enabled) {
+            NoteStreamCopy(memory, device_addr, size, scheduler.CurrentTick());
+        }
         // bbport: the guest data is copied on a copy thread, started now; submission and
         // guest-visible fences wait for it (Scheduler::WaitHostCopies).
         if (!stream_buffer.mapped_data.empty() &&
@@ -1349,6 +1427,10 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
             const u64 tick = scheduler.CurrentTick();
             auto& slot = reuse[((device_addr >> 4) ^ (device_addr >> 17) ^ size) % reuse.size()];
             if (reusing && slot.tick == tick && slot.address == device_addr && slot.size == size) {
+                if (BbStats::enabled) {
+                    g_stream_stats.reused.fetch_add(1, std::memory_order_relaxed);
+                    g_stream_stats.reused_bytes.fetch_add(size, std::memory_order_relaxed);
+                }
                 return {&stream_buffer, slot.offset};
             }
             if (const auto offset = stream_buffer.Reserve(size, instance.UniformMinAlignment())) {
